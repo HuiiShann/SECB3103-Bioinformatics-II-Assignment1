@@ -539,6 +539,7 @@ if __name__ == "__main__":
         lab_options = [
             "Lab 1 · Protein Retrieval & Analysis",
             "Lab 2 · Pairwise Sequence Alignment",
+            "Assignment 1 · Network & Conservation",
         ]
         st.session_state.setdefault("active_lab", lab_options[0])
         with st.container(key="lab_nav"):
@@ -548,8 +549,12 @@ if __name__ == "__main__":
                 key="active_lab",
                 label_visibility="collapsed",
             )
-        if (active_lab or lab_options[0]).startswith("Lab 2"):
+        selected = active_lab or lab_options[0]
+        if selected.startswith("Lab 2"):
             lab2.render_app(standalone=False)
+        elif selected.startswith("Assignment 1"):
+            import assignment1_view
+            assignment1_view.render_app(standalone=False)
         else:
             render_app(standalone=False)
 
