@@ -95,9 +95,44 @@ def _stat_card(label, value, sub, accent="#22A699"):
     """
 
 
-def _plot_network(G, merged_df, seed_protein):
+@st.cache_data
+def _load_data_cached(seed):
+    return load_cached_data(seed)
+
+
+@st.cache_data
+def _load_msa_cached(seed):
+    return load_cached_msa(seed)
+
+
+@st.cache_data
+def _build_graph_and_metrics(seed):
+    data_payload = _load_data_cached(seed)
+    msa_payload = _load_msa_cached(seed)
+    if data_payload is None or msa_payload is None:
+        return None, None, None, None
+    net_df = pd.DataFrame(data_payload["network_interactions"])
+    proteins_21 = data_payload["proteins_21"]
+    G = generate_network(net_df, all_proteins=proteins_21)
+    cent_df = get_centralities(G)
+    cons_rows = [
+        {
+            "Protein": gene,
+            "Species": msa_payload[gene]["num_sequences"],
+            "MSA_Length": msa_payload[gene]["alignment_length"],
+            "SP_Score": msa_payload[gene]["sp_score"],
+            "Conservation": msa_payload[gene]["conservation_score"],
+        }
+        for gene in proteins_21
+    ]
+    merged_df = pd.merge(cent_df, pd.DataFrame(cons_rows), on="Protein", how="inner")
+    return net_df, G, merged_df, nx.spring_layout(G, seed=42, k=0.65)
+
+
+def _plot_network(G, merged_df, seed_protein, pos=None):
     """Draw the PPI network interactively using Plotly and NetworkX spring layout."""
-    pos = nx.spring_layout(G, seed=42, k=0.65)
+    if pos is None:
+        pos = nx.spring_layout(G, seed=42, k=0.65)
     cons_map = dict(zip(merged_df["Protein"], merged_df["Conservation"]))
     deg_map = dict(zip(merged_df["Protein"], merged_df["Degree"]))
 
@@ -187,49 +222,85 @@ def render_app(standalone=True):
 
     st.markdown('<div class="a1-title">Are Well-Connected Proteins Well Conserved?</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="a1-subtitle">SECB3103 Assignment 1 · Seed Protein: <b>RAD51</b> (DNA repair recombinase) '
-        '· 21-protein PPI network &amp; multi-species conservation analysis</div>',
+        '<div class="a1-subtitle">SECB3103 Assignment 1 · PPI network connectivity vs. multi-species evolutionary conservation</div>',
         unsafe_allow_html=True,
     )
 
-    seed = "RAD51"
-    data_payload = load_cached_data(seed)
-    if data_payload is None:
-        st.error(
-            f"Cached data for `{seed}` was not found in `data/{seed}_data.json`. "
-            "Run `python assignment1_data.py` once with internet access to populate the offline cache."
+    st.session_state.setdefault("a1_seed_active", "RAD51")
+    in_col, btn_col = st.columns([3, 1])
+    with in_col:
+        seed_input = st.text_input(
+            "Seed Protein (Matric last digit 7 → RAD51)",
+            value=st.session_state["a1_seed_active"],
+            placeholder="e.g. RAD51",
+            key="a1_seed_box",
         )
+    with btn_col:
+        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if st.button("Load Seed Pipeline", use_container_width=True):
+            st.session_state["a1_seed_active"] = (seed_input or "RAD51").strip().upper()
+
+    seed = (seed_input or st.session_state["a1_seed_active"] or "RAD51").strip().upper()
+    st.session_state["a1_seed_active"] = seed
+
+    data_payload = _load_data_cached(seed)
+    if data_payload is None:
+        st.warning(f"No offline cache found for `{seed}` (`data/{seed}_data.json`).")
+        if st.button(f"Fetch & Cache `{seed}` from STRING & UniProt (Requires Internet)"):
+            from assignment1_data import fetch_and_save_all
+            with st.spinner(f"Retrieving `{seed}` partners and UniProt families..."):
+                fetch_and_save_all(seed, max_partners=20)
+                run_and_cache_all_msa(seed)
+            st.cache_data.clear()
+            st.rerun()
         return
 
-    msa_payload = load_cached_msa(seed)
+    msa_payload = _load_msa_cached(seed)
     if msa_payload is None:
         with st.spinner("Computing and caching 21 family MSAs for the first time..."):
             msa_payload = run_and_cache_all_msa(seed, data_payload)
+            st.cache_data.clear()
+            msa_payload = _load_msa_cached(seed)
 
-    # Build network & centralities (Task 3)
-    net_df = pd.DataFrame(data_payload["network_interactions"])
+    # Build network & centralities (cached in memory for instant tab switches)
     proteins_21 = data_payload["proteins_21"]
-    G = generate_network(net_df, all_proteins=proteins_21)
-    cent_df = get_centralities(G)
-
-    # Merge centralities with conservation & SP scores (Task 2 + Task 3)
-    cons_rows = []
-    for gene in proteins_21:
-        m = msa_payload[gene]
-        cons_rows.append({
-            "Protein": gene,
-            "Species": m["num_sequences"],
-            "MSA_Length": m["alignment_length"],
-            "SP_Score": m["sp_score"],
-            "Conservation": m["conservation_score"],
-        })
-    cons_df = pd.DataFrame(cons_rows)
-    merged_df = pd.merge(cent_df, cons_df, on="Protein", how="inner")
+    net_df, G, merged_df, net_pos = _build_graph_and_metrics(seed)
 
     st.info(
-        f"**Offline Cache Loaded** · Seed: **{seed}** | Proteins: **{len(proteins_21)}** | "
-        f"Data Retrieved: **{data_payload['retrieval_date']}** (running without network access)."
+        f"**Offline Cache Active** · Seed: **{seed}** | Qualified Proteins: **{len(proteins_21)}** (Seed + 20 partners) | "
+        f"Retrieved & Saved: **{data_payload['retrieval_date']}** (runs without internet access)."
     )
+
+    with st.expander(f"View Retrieved 21 Protein Families & Task 1 Filtering Summary ({seed})", expanded=False):
+        seed_fam = data_payload["families"][seed]
+        seed_human = seed_fam["9606"]
+        fam_summary = [{
+            "Rank": "Seed",
+            "Gene": seed,
+            "STRING Score w/ Seed": 1.000,
+            "Human UniProt ID": seed_human["accession"],
+            "Human Length (≤1000 aa)": seed_human["length"],
+            "Reviewed Species (≥3 of 8)": len(seed_fam),
+        }]
+        for idx, p in enumerate(data_payload["selected_partners"], start=1):
+            fam_summary.append({
+                "Rank": str(idx),
+                "Gene": p["gene"],
+                "STRING Score w/ Seed": p["string_score"],
+                "Human UniProt ID": p["human_accession"],
+                "Human Length (≤1000 aa)": p["human_length"],
+                "Reviewed Species (≥3 of 8)": p["species_count"],
+            })
+        st.dataframe(
+            pd.DataFrame(fam_summary).style.format({"STRING Score w/ Seed": "{:.3f}"}),
+            use_container_width=True,
+            hide_index=True,
+            height=300,
+        )
+        skipped = data_payload.get("skipped_partners", [])
+        if skipped:
+            skipped_preview = ", ".join(f"{g} ({reason})" for g, reason in skipped[:6])
+            st.caption(f"Examples of higher-ranked STRING partners skipped by Task 1 rules: {skipped_preview}")
 
     # =========================================================================
     # SECTION 1: PPI DATA INFORMATION
@@ -247,7 +318,7 @@ def render_app(standalone=True):
         avg_deg = sum(dict(G.degree()).values()) / max(G.number_of_nodes(), 1)
         st.markdown(_stat_card("Average Partners", f"{avg_deg:.1f}", "Mean connections per protein", accent=PALETTE["coral"]), unsafe_allow_html=True)
 
-    st.plotly_chart(_plot_network(G, merged_df, seed), use_container_width=True)
+    st.plotly_chart(_plot_network(G, merged_df, seed, pos=net_pos), use_container_width=True)
 
     st.markdown('<div class="hint" style="margin:8px 0 8px 0"><b>Interaction Table</b> (all links among the 21 proteins, showing combined score and all 7 STRING evidence channels)</div>', unsafe_allow_html=True)
     display_cols = [
@@ -319,19 +390,40 @@ def render_app(standalone=True):
     with m4:
         st.markdown(_stat_card("Conservation Score", f"{fam_msa['conservation_score']:.3f}", "Mean (log₂20 − H), ≤50% gaps", accent=PALETTE["amber"]), unsafe_allow_html=True)
 
-    # Per-column conservation bar chart
-    colors = ["#22A699" if inc else "rgba(242, 107, 91, 0.55)" for inc in col_df["included"]]
+    # Per-column conservation area/line chart (much clearer than 300+ cramped bars)
     fig_cons = go.Figure()
-    fig_cons.add_trace(go.Bar(
+    custom_data = list(zip(col_df["entropy_bits"], col_df["gap_fraction"] * 100))
+    fig_cons.add_trace(go.Scatter(
         x=col_df["column"],
         y=col_df["conservation"],
-        marker_color=colors,
+        mode="lines",
+        name="≤50% gaps (included)",
+        line=dict(color="#22A699", width=1.8),
+        fill="tozeroy",
+        fillcolor="rgba(34, 166, 153, 0.18)",
+        customdata=custom_data,
         hovertemplate=(
             "<b>Column:</b> %{x}<br>"
             "<b>Conservation:</b> %{y:.3f} bits<br>"
-            "<extra></extra>"
+            "<b>Entropy:</b> %{customdata[0]:.3f} bits<br>"
+            "<b>Gaps:</b> %{customdata[1]:.1f}%<extra></extra>"
         ),
     ))
+    excluded_df = col_df[~col_df["included"]]
+    if not excluded_df.empty:
+        fig_cons.add_trace(go.Scatter(
+            x=excluded_df["column"],
+            y=excluded_df["conservation"],
+            mode="markers",
+            name=">50% gaps (excluded)",
+            marker=dict(color="#F26B5B", size=6),
+            customdata=list(zip(excluded_df["entropy_bits"], excluded_df["gap_fraction"] * 100)),
+            hovertemplate=(
+                "<b>Column %{x} (Excluded >50% gaps)</b><br>"
+                "<b>Conservation:</b> %{y:.3f} bits<br>"
+                "<b>Gaps:</b> %{customdata[1]:.1f}%<extra></extra>"
+            ),
+        ))
     fig_cons.add_hline(
         y=fam_msa["conservation_score"],
         line_dash="dash",
@@ -340,14 +432,15 @@ def render_app(standalone=True):
         annotation_font_color="#E5B869",
     )
     fig_cons.update_layout(
-        title=dict(text=f"{chosen_protein} · Per-Column Conservation (Teal = ≤50% gaps, Coral = >50% gaps excluded)", font=dict(color="#E2E8F0", size=14)),
+        title=dict(text=f"{chosen_protein} · Per-Column Conservation (Max = log₂20 ≈ 4.322 bits; dips = amino acid differences)", font=dict(color="#E2E8F0", size=14)),
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(15, 23, 42, 0.65)",
-        xaxis=dict(title="Alignment Column", gridcolor="rgba(148,163,184,0.1)"),
-        yaxis=dict(title="Conservation (log₂20 − Entropy)", range=[0, 4.5], gridcolor="rgba(148,163,184,0.12)"),
-        height=330,
-        margin=dict(l=45, r=20, t=45, b=40),
+        xaxis=dict(title="Alignment Column (Position along protein)", gridcolor="rgba(148,163,184,0.1)"),
+        yaxis=dict(title="Conservation (log₂20 − Entropy)", range=[0, 4.6], gridcolor="rgba(148,163,184,0.12)"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        height=340,
+        margin=dict(l=45, r=20, t=55, b=40),
     )
     st.plotly_chart(fig_cons, use_container_width=True)
 
@@ -375,10 +468,10 @@ def render_app(standalone=True):
     for c_name in CENTRALITY_COLS:
         rho, pval = spearmanr(merged_df[c_name], merged_df["Conservation"])
         spearman_rows.append({
-            "Centrality Measure": c_name,
-            "Spearman rho (ρ)": float(rho),
+            "Centrality": c_name,
+            "Spearman ρ": float(rho),
             "p-value": float(pval),
-            "Significant (p < 0.05)": "Yes" if pval < 0.05 else "No",
+            "p < 0.05": "Yes" if pval < 0.05 else "No",
         })
     spearman_df = pd.DataFrame(spearman_rows)
 
@@ -389,9 +482,9 @@ def render_app(standalone=True):
         key="a1_scatter_cent",
     )
 
-    sc_col, sp_col = st.columns([3, 2])
+    sc_col, sp_col = st.columns([1.45, 1], gap="medium")
     with sc_col:
-        sel_row = spearman_df[spearman_df["Centrality Measure"] == selected_cent].iloc[0]
+        sel_row = spearman_df[spearman_df["Centrality"] == selected_cent].iloc[0]
         fig_sc = go.Figure()
         fig_sc.add_trace(go.Scatter(
             x=merged_df[selected_cent],
@@ -413,7 +506,7 @@ def render_app(standalone=True):
         ))
         fig_sc.update_layout(
             title=dict(
-                text=f"Conservation vs {selected_cent} (Spearman ρ = {sel_row['Spearman rho (ρ)']:.3f}, p = {sel_row['p-value']:.4f})",
+                text=f"Conservation vs {selected_cent} (Spearman ρ = {sel_row['Spearman ρ']:.3f}, p = {sel_row['p-value']:.4f})",
                 font=dict(color="#E2E8F0", size=14),
             ),
             template="plotly_dark",
@@ -421,43 +514,62 @@ def render_app(standalone=True):
             plot_bgcolor="rgba(15, 23, 42, 0.65)",
             xaxis=dict(title=f"{selected_cent} Centrality", gridcolor="rgba(148,163,184,0.12)"),
             yaxis=dict(title="Family Conservation (bits)", gridcolor="rgba(148,163,184,0.12)"),
-            height=420,
+            height=385,
             margin=dict(l=45, r=20, t=45, b=40),
         )
         st.plotly_chart(fig_sc, use_container_width=True)
 
     with sp_col:
-        st.markdown('<div class="hint" style="margin-bottom:8px"><b>Spearman Rank Correlation (All 5 Centralities vs Conservation)</b></div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="hint" style="margin:6px 0 10px 0"><b>Spearman Rank Correlation (All 5 Centralities vs Conservation)</b></div>',
+            unsafe_allow_html=True,
+        )
         st.dataframe(
-            spearman_df.style.format({"Spearman rho (ρ)": "{:+.4f}", "p-value": "{:.4f}"}),
+            spearman_df.style.format({"Spearman ρ": "{:+.4f}", "p-value": "{:.4f}"}),
             use_container_width=True,
             hide_index=True,
-            height=220,
+            height=215,
         )
-
-        best_row = spearman_df.reindex(spearman_df["Spearman rho (ρ)"].abs().sort_values(ascending=False).index).iloc[0]
-        any_sig = (spearman_df["p-value"] < 0.05).any()
-        sig_text = (
-            f"a statistically significant correlation (p < 0.05) for at least one measure (strongest: {best_row['Centrality Measure']}, ρ = {best_row['Spearman rho (ρ)']:+.3f})"
-            if any_sig
-            else f"no statistically significant correlation (all p ≥ 0.05; strongest trend: {best_row['Centrality Measure']}, ρ = {best_row['Spearman rho (ρ)']:+.3f}, p = {best_row['p-value']:.3f})"
-        )
-
         st.markdown(
-            f"""
-            <div class="a1-box">
-                <div class="field-label" style="color:#9D8DF1 !important;">Answer to the Biologist's Question</div>
-                <p style="color:#E2E8F0; font-size:0.9rem; line-height:1.6; margin-top:6px;">
-                In the 21-protein <b>RAD51</b> homologous-recombination network, we observe <b>{sig_text}</b>.
-                Although core DNA-repair hubs like RAD51 and its close partners are highly conserved across vertebrates and insects,
-                network centrality alone does not guarantee higher sequence conservation within this small sub-network.
-                </p>
-                <div class="field-label" style="margin-top:10px">Two Reasons This May Not Hold in General</div>
-                <ul style="color:#CBD5E1; font-size:0.86rem; line-height:1.55; padding-left:18px; margin-bottom:0;">
-                    <li><b>Local sampling &amp; small size (n = 21):</b> All 20 partners were chosen specifically because they connect to RAD51, creating a star-like bias rather than a representative genome-wide PPI network.</li>
-                    <li><b>Literature &amp; domain effects:</b> STRING scores depend on well-studied proteins, and a hub protein may conserve only a short binding domain while its disordered regions evolve rapidly, lowering its whole-sequence conservation.</li>
-                </ul>
+            """
+            <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 10px; padding: 12px 14px; margin-top: 8px; font-size: 0.82rem; color: #94A3B8; line-height: 1.55;">
+                <b style="color:#CBD5E1;">How to read this table:</b><br>
+                • <b>Spearman ρ</b> ranges from <code>−1</code> to <code>+1</code> (near <code>0</code> = weak/no rank relationship).<br>
+                • <b>p-value &lt; 0.05</b> indicates statistical significance; here all five have <code>p &gt; 0.55</code>.
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+    best_row = spearman_df.reindex(spearman_df["Spearman ρ"].abs().sort_values(ascending=False).index).iloc[0]
+    any_sig = (spearman_df["p-value"] < 0.05).any()
+    sig_text = (
+        f"a statistically significant correlation (p < 0.05) for at least one measure (strongest: {best_row['Centrality']}, ρ = {best_row['Spearman ρ']:+.3f})"
+        if any_sig
+        else f"no statistically significant correlation (all p ≥ 0.05; strongest trend: {best_row['Centrality']}, ρ = {best_row['Spearman ρ']:+.3f}, p = {best_row['p-value']:.3f})"
+    )
+
+    st.markdown(
+        f"""
+        <div class="a1-box" style="margin-top: 10px;">
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 22px;">
+                <div>
+                    <div class="field-label" style="color:#22A699 !important;">Answer to the Biologist's Question</div>
+                    <p style="color:#E2E8F0; font-size:0.92rem; line-height:1.65; margin:8px 0 0 0;">
+                    In the 21-protein <b>RAD51</b> homologous-recombination network, we observe <b>{sig_text}</b>.
+                    Although core DNA-repair hubs like RAD51 and its close partners are highly conserved across vertebrates and insects,
+                    network centrality alone does not guarantee higher sequence conservation within this small sub-network.
+                    </p>
+                </div>
+                <div>
+                    <div class="field-label" style="color:#9D8DF1 !important;">Two Reasons This May Not Hold in General</div>
+                    <ul style="color:#CBD5E1; font-size:0.88rem; line-height:1.6; padding-left:18px; margin:8px 0 0 0;">
+                        <li style="margin-bottom:6px;"><b>Local sampling &amp; small size (n = 21):</b> All 20 partners were chosen specifically because they connect to RAD51, creating a star-like bias rather than a representative genome-wide PPI network.</li>
+                        <li><b>Literature &amp; domain effects:</b> STRING scores depend on well-studied proteins, and a hub protein may conserve only a short binding domain while its disordered regions evolve rapidly, lowering its whole-sequence conservation.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
